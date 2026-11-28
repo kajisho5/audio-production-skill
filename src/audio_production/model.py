@@ -58,6 +58,7 @@ TRANSCRIPT_SCHEMA = "transcription-skill/transcript/0.1"   # the transcript docu
 
 # ---- parameter schemas: name -> {type, required, min, max, enum, description}
 _NUM, _INT, _BOOL, _STR, _RANGES, _LEVELS, _STAGE = "number", "integer", "boolean", "string", "ranges", "levels", "stage"
+_STARTS = "starts"
 _DUCK, _WORDS, _TRANSCRIPT, _LEXICON, _VERSIONS, _STEMS = "duck", "words", "transcript", "lexicon", "loudness_versions", "stems"
 _AUTOMIX_CHANNELS, _LANGUAGES = "automix_channels", "languages"
 
@@ -167,6 +168,15 @@ AUDIO_STREAM_PARAM: Dict[str, Any] = {"type": _INT, "required": False, "min": 0,
                                        "description": "0-based index of the input's audio stream to process (ffmpeg-skill audio.py --audio-stream; "
                                                        "probe lists a source's streams under audio_streams); ffmpeg-skill refuses an index the input does not have"}
 
+# MIX_AT `starts`: the second each input's sound begins on the mix's timeline (a cue sheet's cue times: an effect placed at a
+# moment of the programme), ADR-32. A new operation beside MIX / MIX_TRACKS, whose contract entries stay as they are.
+MAX_START_SECONDS = 86400.0
+STARTS_PARAM: Dict[str, Any] = {"type": _STARTS, "required": False, "min": 0.0, "max": MAX_START_SECONDS,
+    "description": "per-input start time in seconds on the mix's timeline, aligned with inputs (0: the input is not shifted). An input "
+                   "with a start above 0 is written as 16-bit PCM and shifted by round(start x its sample rate) samples of silence in this process (pcm.delay); "
+                   "input 0 (the programme, which sets the duration) must start at 0, and a started input must begin before the programme ends. "
+                   "To skip the first seconds of an effect (a cue sheet's file_offset), TRIM it first"}
+
 OPERATION_TYPES: Dict[str, Dict[str, Any]] = {
     "GAIN": {"description": "Apply a fixed gain in dB", "inputs": (1, 1), "parameters": {
         "gain_db": {"type": _NUM, "required": True, "min": -60.0, "max": 60.0, "description": "gain in dB (negative attenuates)"},
@@ -210,6 +220,10 @@ OPERATION_TYPES: Dict[str, Dict[str, Any]] = {
                                      "language names) plus that language's inputs, at the same levels and pans; referenced as op:<op_id>.<language_id>. The "
                                      "operation itself is then a track set: an output referencing it is written as one audio track per language, named and tagged "
                                      "with its language (format mkv: PCM, mp4: AAC; ffmpeg-skill/audio --track). Without languages the operation is one mix"}}},
+    "MIX_AT": {"description": "MIX (the same fold, levels and duration: input 0's) with each input placed at a start time on the programme's timeline, e.g. the effects "
+                              "of a sound-design sfx-cues cue sheet at their cue times; optional pan per input as MIX_TRACKS; no duck, no languages", "inputs": (2, MAX_MIX_INPUTS), "parameters": {
+        "levels": {"type": _LEVELS, "required": False, "description": "per-input {gain_db, mute, pan?}, aligned with inputs (omit: 0 dB, unmuted, no pan), as MIX_TRACKS (a cue's gain_db is its input's gain_db)"},
+        "starts": dict(STARTS_PARAM, required=True)}},
     "AUTOMIX": {"description": "Gain-sharing automatic mix of 2..8 microphone inputs (one person each): every shared input's gain follows its share of the total level, "
                                "so the shared gains always sum to 0 dB (power) and the noise of the mix stays that of one open input; the inputs not carrying the "
                                "sound are as far down as their level is below the one that is. Mono output, input 0's duration; every input must share one sample rate. "
@@ -432,6 +446,15 @@ def _levels(value: Any, where: str, n_inputs: int, allow_pan: bool = False) -> L
         if "pan" in d:
             e["pan"] = _number(d["pan"], f"{where}[{i}].pan", -1.0, 1.0)
         out.append(e)
+    return out
+
+
+def _starts(value: Any, where: str, n_inputs: int) -> List[float]:
+    if not isinstance(value, list) or len(value) != n_inputs:
+        raise AudioError("INVALID_REQUEST", f"{where} must be an array with one start time (seconds) per input ({n_inputs})", {"field": where})
+    out = [_number(v, f"{where}[{i}]", 0.0, MAX_START_SECONDS) for i, v in enumerate(value)]
+    if out[0] != 0.0:
+        raise AudioError("INVALID_TIME_RANGE", f"{where}[0] must be 0: input 0 is the programme (it sets the mix's duration)", {"field": f"{where}[0]", "start": out[0]})
     return out
 
 
@@ -728,7 +751,9 @@ def validate_parameters(op_type: str, params: Any, n_inputs: int, where: str) ->
         elif t == _RANGES:
             out[name] = [r.to_dict() for r in _ranges(v, w)]
         elif t == _LEVELS:
-            out[name] = _levels(v, w, n_inputs, allow_pan=op_type == "MIX_TRACKS")
+            out[name] = _levels(v, w, n_inputs, allow_pan=op_type in ("MIX_TRACKS", "MIX_AT"))
+        elif t == _STARTS:
+            out[name] = _starts(v, w, n_inputs)
         elif t == _DUCK:
             out[name] = _duck(v, w, n_inputs)
         elif t == _WORDS:
@@ -759,7 +784,7 @@ def validate_parameters(op_type: str, params: Any, n_inputs: int, where: str) ->
             raise AudioError("INVALID_REQUEST", f"{where}.levels: mute is not accepted by STEMS (leave the input out instead)", {"field": f"{where}.levels"})
     if op_type == "AUTOMIX":
         out.setdefault("channels", [{k: s["default"] for k, s in AUTOMIX_CHANNEL_FIELDS.items()} for _ in range(n_inputs)])
-    if op_type in ("MIX", "MIX_TRACKS") and "levels" not in out:
+    if op_type in ("MIX", "MIX_TRACKS", "MIX_AT") and "levels" not in out:
         out["levels"] = [{"gain_db": 0.0, "mute": False} for _ in range(n_inputs)]
     if op_type == "MIX_TRACKS" and "languages" in out:
         for lang in out["languages"]:

@@ -126,6 +126,32 @@ def pan_mono(src: str, dst: str, pan: float) -> Dict[str, Any]:
     return {"pan": pan, "left_gain_db": round(20 * math.log10(max(gl, 1e-9)), 3), "right_gain_db": round(20 * math.log10(max(gr, 1e-9)), 3), "samples": r.frames}
 
 
+def delay(src: str, dst: str, seconds: float) -> Dict[str, Any]:
+    """A 16-bit WAV preceded by round(seconds x rate) frames of silence (every channel), one second at a time: the input
+    placed `seconds` into a mix (MIX / MIX_TRACKS `starts`). The rest of the file is copied sample for sample."""
+    r = _Reader(src)
+    try:
+        lead = int(round(seconds * r.rate))
+        w = _Writer(dst, r.channels, r.rate)
+        try:
+            zeros = array("h", bytes(2 * r.rate * r.channels))
+            left = lead
+            while left > 0:
+                n = min(r.rate, left)
+                w.write(zeros[: n * r.channels])
+                left -= n
+            done = 0
+            while done < r.frames:
+                n = min(r.rate, r.frames - done)
+                w.write(r.read(n))
+                done += n
+        finally:
+            w.close()
+    finally:
+        r.close()
+    return {"start": seconds, "lead_samples": lead, "sample_rate": r.rate, "samples": r.frames, "output_samples": r.frames + lead}
+
+
 def automix(srcs: List[str], dst: str, channels: List[Dict[str, Any]], window_ms: float, max_rate_db_per_s: float,
             hold_below_dbfs: Optional[float] = None) -> Dict[str, Any]:
     """Gain-sharing mix of 1-channel 16-bit WAVs (module docstring). The output has input 0's length; a shorter
