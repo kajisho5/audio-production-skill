@@ -6,12 +6,12 @@ Read this first; do not rely on conversation history. Current state and next tas
 
 A deterministic **audio production execution Skill** of the kajisho5 video production ecosystem (README "What it is,
 and what it is not"). It executes a typed operation graph (GAIN, TRIM, CUT, SILENCE_REMOVE, FILLER_REMOVE, FADE_IN/OUT, NORMALIZE,
-LOUDNESS_SET (several delivery loudness versions), MIX (with duck), STEMS (stem files that sum to the mix), CONCAT, MONO, STEREO, DOWNMIX, NOISE_REDUCTION, DYNAMICS, VOICE_CLEANUP, AUTOMIX (gain-sharing mix of microphone inputs), MIX_TRACKS (pan per input, language-tagged tracks)) through **ffmpeg-skill**'s public contract (any version that declares the tools and flags it uses)
+LOUDNESS_SET (several delivery loudness versions), MIX (with duck), STEMS (stem files that sum to the mix), CONCAT, MONO, STEREO, DOWNMIX, NOISE_REDUCTION, DYNAMICS, VOICE_CLEANUP, AUTOMIX (gain-sharing mix of microphone inputs), MIX_TRACKS (pan per input, language-tagged tracks), MIX_AT (inputs placed at start times: a cue sheet's effects)) through **ffmpeg-skill**'s public contract (any version that declares the tools and flags it uses)
 and reports validated artifacts with provenance. It is not an agent, not a measurement skill, not ffmpeg-skill.
 
 ## Boundaries that must hold
 
-- Sample arithmetic in this process only in `pcm.py` (AUTOMIX, MIX_TRACKS pan; stdlib, on 16-bit PCM WAV ffmpeg-skill wrote, ADR-29 / ADR-30).
+- Sample arithmetic in this process only in `pcm.py` (AUTOMIX, MIX_TRACKS pan, MIX_AT starts; stdlib, on 16-bit PCM WAV ffmpeg-skill wrote, ADR-29 / ADR-30).
 - No shell, no `ffmpeg` call of its own, no filter strings, no request field may name a command / argv / executable
   (`model.FORBIDDEN_KEYS`); one `subprocess.Popen` in `adapter.py`; allow-listed ffmpeg-skill scripts only.
 - No production defaults (`target_lufs`, `true_peak_db`, silence ranges, the filler lexicon are always explicit), no

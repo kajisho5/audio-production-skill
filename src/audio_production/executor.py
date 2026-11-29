@@ -69,6 +69,7 @@ TOOL_FOR: Dict[str, Tuple[str, List[str]]] = {
     "CONCAT": ("join", ["filter:acrossfade"]),
     "AUTOMIX": ("audio", []),                                 # inputs written as 16-bit PCM by ffmpeg-skill/audio, then pcm.automix here
     "MIX_TRACKS": ("audio", ["filter:amix"]),
+    "MIX_AT": ("audio", ["filter:amix"]),
     "LANGUAGE_MIX": ("audio", ["filter:amix"]),               # graph node of one language mix of a MIX_TRACKS with languages
     "LANGUAGE_TRACKS": ("audio", []),                         # graph node of a MIX_TRACKS with languages: one track per language (--track)
     "EXPORT": ("audio", []),
@@ -369,7 +370,7 @@ class Executor:
         elif node.type in ("FADE_IN", "FADE_OUT"):
             fade_ranges(ins[0].segments, p["duration"] if node.type == "FADE_IN" else None, p["duration"] if node.type == "FADE_OUT" else None)
             st.segments = list(ins[0].segments)
-        elif node.type in ("MIX", "MIX_TRACKS", "LANGUAGE_MIX"):
+        elif node.type in ("MIX", "MIX_TRACKS", "MIX_AT", "LANGUAGE_MIX"):
             # a language mix sums only its members (input 0, the floor, is always one: it sets the duration)
             st.segments = mix([ins[k].segments for k in p["members"]] if node.type == "LANGUAGE_MIX" else [i.segments for i in ins])
             if all(lv["mute"] for lv in p["levels"]):
@@ -392,6 +393,13 @@ class Executor:
                                          {"input": k, "channels": ch, "reason": "panned_mix_is_stereo"})
                 st.measurements["pan"] = [{"input": k, "pan": lv.get("pan", 0.0) if self._expected_channels(states, ins[k], sources) == 1 else None}
                                           for k, lv in zip(members, p["levels"]) if not lv["mute"]]
+            if "starts" in p:
+                programme = total_duration(ins[0].segments)
+                for k, start, lv in zip(members, p["starts"], p["levels"]):
+                    if start > 0 and not lv["mute"] and start >= programme - 1e-9:
+                        raise AudioError("INVALID_TIME_RANGE", f"{where}: input {k} starts at {start}s, at or after the end of the programme ({programme:.3f}s, input 0); "
+                                         "it would not be heard", {"input": k, "start": start, "duration": programme})
+                st.measurements["starts"] = [{"input": k, "start": start} for k, start, lv in zip(members, p["starts"], p["levels"]) if start > 0 and not lv["mute"]]
             if node.type == "LANGUAGE_MIX":
                 st.measurements["language"] = {"language_id": p["language_id"], "language": p["language"], "title": p.get("title"),
                                                "members": [node.inputs[k] for k in members]}
@@ -515,7 +523,7 @@ class Executor:
             return int(sources[node.track.source_id]["channels"])  # type: ignore[union-attr]
         if node.type in ("MONO", "AUTOMIX"):
             return 1
-        if node.type in ("MIX_TRACKS", "LANGUAGE_MIX") and any("pan" in lv for lv in node.parameters["levels"]):
+        if node.type in ("MIX_TRACKS", "MIX_AT", "LANGUAGE_MIX") and any("pan" in lv for lv in node.parameters["levels"]):
             return 2
         if node.type == "LANGUAGE_TRACKS":
             return self._expected_channels(states, states[node.inputs[0]], sources)
@@ -554,7 +562,7 @@ class Executor:
     def sidecars(out_path: Path) -> List[Path]:
         """Temporary files a node may create next to its intermediate (decoded copy, MIX fold steps)."""
         base = str(out_path)[:-4]
-        return [Path(f"{base}.{kind}{k}.wav") for kind in ("mix", "am", "panc", "pan") for k in range(0, 8)] + [Path(base + NO_STREAM_SUFFIX)]
+        return [Path(f"{base}.{kind}{k}.wav") for kind in ("mix", "am", "panc", "dly", "pan") for k in range(0, 8)] + [Path(base + NO_STREAM_SUFFIX)]
 
     def _argv(self, st: NodeState, states: Dict[str, NodeState], sources: Dict[str, Dict[str, Any]], out_path: Path) -> List[Tuple[str, List[str]]]:
         """One or more ffmpeg-skill invocations (tool, argv without the script and --json) for this node. Every value
@@ -649,9 +657,9 @@ class Executor:
                 calls.append(("audio", args + ["-o", target]))
                 main = target
             return calls
-        if node.type in ("MIX", "MIX_TRACKS", "LANGUAGE_MIX"):
+        if node.type in ("MIX", "MIX_TRACKS", "MIX_AT", "LANGUAGE_MIX"):
             members = p["members"] if node.type == "LANGUAGE_MIX" else list(range(len(node.inputs)))
-            return self._mix_calls(states, sources, node, members, p["levels"], p.get("duck"), o)
+            return self._mix_calls(states, sources, node, members, p["levels"], p.get("duck"), o, p.get("starts"))
         if node.type == "AUTOMIX":
             # every input written as 16-bit PCM WAV, one channel (ffmpeg-skill/audio, --mono for a 2-channel one), then
             # the gain-sharing mix computed here (pcm.automix): ffmpeg-skill has no gain envelope (ADR-29)
@@ -667,12 +675,14 @@ class Executor:
         raise AudioError("INTERNAL_ERROR", f"no argv builder for {node.type}")
 
     def _mix_calls(self, states: Dict[str, NodeState], sources: Dict[str, Dict[str, Any]], node: Node, members: List[int], levels: List[Dict[str, Any]],
-                   duck: Optional[Dict[str, Any]], o: str) -> List[Tuple[str, List[str]]]:
-        """MIX, MIX_TRACKS and one language mix: pairwise fold through ffmpeg-skill/audio --music (main + one bed per call);
+                   duck: Optional[Dict[str, Any]], o: str, starts: Optional[List[float]] = None) -> List[Tuple[str, List[str]]]:
+        """MIX, MIX_TRACKS, MIX_AT and one language mix: pairwise fold through ffmpeg-skill/audio --music (main + one bed per call);
         intermediates next to the output. With duck, the ducked bed is folded first, keyed by input 0 alone
         (ffmpeg-skill's sidechain duck inside that call); the other inputs are summed afterwards un-ducked (amix
         normalize=0, so the fold order does not change the sum). With a pan, every 1-channel input is first written
-        as 16-bit PCM (ffmpeg-skill/audio) and placed in stereo here (pcm.pan_mono, constant power; ADR-30)."""
+        as 16-bit PCM (ffmpeg-skill/audio) and placed in stereo here (pcm.pan_mono, constant power; ADR-30). With `starts`, an
+        input that starts after 0 is written as 16-bit PCM and preceded by silence here (pcm.delay, ADR-32) before the pan
+        and the fold (MIX_AT only)."""
         calls: List[Tuple[str, List[str]]] = []
         order = list(range(len(members)))
         if duck:
@@ -687,9 +697,19 @@ class Executor:
                 continue
             st_in = states[node.inputs[members[j]]]
             path = self._artifact_path(st_in, sources)
-            if panned and self._expected_channels(states, st_in, sources) == 1:
-                conformed, placed = f"{o[:-4]}.panc{j}.wav", f"{o[:-4]}.pan{j}.wav"
-                calls += [("audio", [path, "-o", conformed]), ("pcm", ["pan", placed, conformed, repr(float(lv.get("pan", 0.0)))])]
+            late = starts is not None and starts[j] > 0
+            pan_it = panned and self._expected_channels(states, st_in, sources) == 1
+            if late:
+                conformed, shifted = f"{o[:-4]}.panc{j}.wav", f"{o[:-4]}.dly{j}.wav"
+                calls += [("audio", [path, "-o", conformed]), ("pcm", ["delay", shifted, conformed, repr(float(starts[j] if starts else 0.0))])]
+                path = shifted
+            if pan_it:
+                placed = f"{o[:-4]}.pan{j}.wav"
+                if not late:
+                    conformed = f"{o[:-4]}.panc{j}.wav"
+                    calls.append(("audio", [path, "-o", conformed]))
+                    path = conformed
+                calls.append(("pcm", ["pan", placed, path, repr(float(lv.get("pan", 0.0)))]))
                 path = placed
             live.append((path, lv["gain_db"]))
         main_path, main_gain = live[0]
@@ -756,7 +776,7 @@ class Executor:
             self.skill.cancel()
             raise AudioError("CANCELLED", "interrupted while an in-process step was running", {"reason": "signal"})
         st.seconds += round(time.monotonic() - t0, 3)
-        st.tool_commands.append("[in-process] audio_production.pcm." + ("automix" if args[0] == "automix" else "pan_mono") + " " + " ".join(args[1:]))
+        st.tool_commands.append("[in-process] audio_production.pcm." + {"automix": "automix", "delay": "delay"}.get(args[0], "pan_mono") + " " + " ".join(args[1:]))
 
     def _pcm_step(self, st: NodeState, p: Dict[str, Any], args: List[str]) -> None:
         if args[0] == "automix":
@@ -764,6 +784,9 @@ class Executor:
             st.measurements["automix"] = m
             if m["clipped_samples"]:
                 self.warnings.append(f"AUTOMIX {st.node.node_id}: {m['clipped_samples']} samples reached full scale and were clipped (lower gain_db)")
+        elif args[0] == "delay":
+            m = pcm.delay(args[2], args[1], float(args[3]))
+            st.measurements.setdefault("start_applied", []).append(m)
         elif args[0] == "pan":
             m = pcm.pan_mono(args[2], args[1], float(args[3]))
             st.measurements.setdefault("pan_applied", []).append(m)

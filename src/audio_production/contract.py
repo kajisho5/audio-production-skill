@@ -29,7 +29,7 @@ CAPABILITY_IDS: Dict[str, str] = {
     "MONO": "audio.mono", "STEREO": "audio.stereo", "DOWNMIX": "audio.downmix", "NOISE_REDUCTION": "audio.noise_reduction",
     "DYNAMICS": "audio.dynamics", "CONCAT": "audio.concat", "VOICE_CLEANUP": "audio.voice_cleanup",
     "FILLER_REMOVE": "audio.filler_remove", "LOUDNESS_SET": "audio.loudness_set", "STEMS": "audio.stems",
-    "AUTOMIX": "audio.automix", "MIX_TRACKS": "audio.mix_tracks",
+    "AUTOMIX": "audio.automix", "MIX_TRACKS": "audio.mix_tracks", "MIX_AT": "audio.mix_at",
 }
 
 
@@ -61,8 +61,14 @@ def _param_schema(ps: Dict[str, Any], op_type: str = "") -> Dict[str, Any]:
     if ps["type"] == "levels":
         out["type"] = "array"
         out["items"] = {"type": "object", "properties": {"gain_db": {"type": "number", "min": -60, "max": 60}, "mute": {"type": "boolean"}}, "additionalProperties": False}
-        if op_type == "MIX_TRACKS":
+        if op_type in ("MIX_TRACKS", "MIX_AT"):
             out["items"]["properties"]["pan"] = {"type": "number", "min": -1, "max": 1}
+    if ps["type"] == "starts":
+        out["type"] = "array"
+        out["items"] = {"type": "number", "min": ps["min"], "max": ps["max"]}
+        out.pop("min", None)
+        out.pop("max", None)
+        out["rule"] = "one entry per input; entry 0 is 0 (input 0 is the programme)"
     if ps["type"] == "automix_channels":
         out["type"] = "array"
         out["items"] = {"type": "object", "properties": {k: dict(v) for k, v in AUTOMIX_CHANNEL_FIELDS.items()}, "additionalProperties": False}
@@ -115,7 +121,7 @@ def operation_specs() -> List[Dict[str, Any]]:
         out.append({"type": typ, "description": spec["description"], "inputs": {"min": spec["inputs"][0], "max": spec["inputs"][1]},
                     "parameters": {k: _param_schema(v, typ) for k, v in spec["parameters"].items()},
                     "tool": f"ffmpeg-skill/{tool}", "required_capabilities": ["ffmpeg-skill", "ffmpeg", "ffprobe", "encoder:pcm_s16le", *extra],
-                    "keeps_timeline": typ not in ("TRIM", "CUT", "SILENCE_REMOVE", "FILLER_REMOVE", "MIX", "STEMS", "CONCAT", "AUTOMIX", "MIX_TRACKS"), "deterministic": "content_equivalent"})
+                    "keeps_timeline": typ not in ("TRIM", "CUT", "SILENCE_REMOVE", "FILLER_REMOVE", "MIX", "STEMS", "CONCAT", "AUTOMIX", "MIX_TRACKS", "MIX_AT"), "deterministic": "content_equivalent"})
     return out
 
 
@@ -183,13 +189,15 @@ def skill_contract() -> Dict[str, Any]:
         "provenance": {"per_operation": ["operation_id", "type", "tool", "tool_versions", "parameters", "input_hashes", "output_hash", "segments", "status", "measurements", "tool_commands_observed"],
                        "per_output": ["skill", "skill_version", "tool", "tool_versions", "output_hash", "operations (chain)", "sources (sha256)"],
                        "identity": "sha256 over canonical JSON of {type, parameters, input identities, tool versions}; sources by file sha256; no timestamps, no UUIDs"},
-        "in_process": {"operations": ["AUTOMIX", "MIX_TRACKS (levels[].pan)"],
+        "in_process": {"operations": ["AUTOMIX", "MIX_TRACKS (levels[].pan)", "MIX_AT (starts)"],
                        "what": "sample arithmetic in this process (Python standard library) on 16-bit PCM WAV that ffmpeg-skill/audio wrote first: AUTOMIX's "
                                "gain sharing and MIX_TRACKS's constant-power pan. No process is started, no ffmpeg runs, nothing outside the work directory is written",
                        "why": "ffmpeg-skill has no gain envelope and no pan flag", "automix_hop_seconds": HOP_SECONDS,
                        "automix_rule": "gain_i = level_i - power sum of every shared input's level (dB): shared gains sum to 0 dB (power); levels slew at most "
                                        "max_gain_rate_db_per_s / 2, so no gain moves faster than max_gain_rate_db_per_s; measurements.automix reports the measured rate, "
                                        "the shared gain sum, each input's open_ratio (share above -6 dB) and mean share, the held ratio and clipped samples",
+                       "start_rule": "an input with starts[i] > 0 is written as 16-bit PCM (ffmpeg-skill/audio) and preceded by round(starts[i] x its sample rate) samples of "
+                                     "silence (pcm.delay), then folded as any input",
                        "pan_law": "constant power: left cos((pan + 1) pi / 4), right sin((pan + 1) pi / 4); 0 = -3.01 dB per side"},
         "language_tracks": {"parameter": "MIX_TRACKS.languages", "part_reference": "op:<op_id>.<language_id> (one language mix, any format)",
                             "set_reference": "op:<op_id> (one audio track per language, in order, each named and tagged)", "set_formats": list(TRACK_SET_FORMATS),

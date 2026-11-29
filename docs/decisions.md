@@ -440,3 +440,31 @@
     tagged `jpn` with its name, the interpreter 12.0 dB above the floor, in `mkv` and `mp4`; the dry run passes and
     writes nothing; two languages as before (ADR-30).
   - *Contract.* Unchanged (same flags, same keys); a patch release.
+
+- **ADR-32 MIX_AT: each input placed at a start time on the programme's timeline.**
+  - *Need.* video-production-agent's YouTube editing pass puts the effects of a sound-design `sfx-cues@1` cue sheet
+    (whoosh on a cut, pop on an emphasis caption) at the cue times. MIX and MIX_TRACKS begin every input at 0, so a cue
+    could not be placed. The cue sheet's `cues[]` already carry what a mix needs: `start` (seconds, clamped at 0, with
+    `file_offset` for the part of a file that would come before 0), `gain_db` and `file`.
+  - *Engine check* (ffmpeg-skill 4.27.0): `audio.py` has no start offset for `--music` / `--effects` / `--track`
+    (`adelay` exists only inside other tools). Requested: ffmpeg-skill #816. Meanwhile the shift is done here, as for
+    the pan: the input is written as 16-bit PCM by `audio.py -o x.wav`, `pcm.delay` writes `round(start x rate)`
+    samples of silence in front of it (rate = the file's own), and the fold goes on as in MIX.
+  - *Why a new operation and not a MIX parameter.* The same reason as ADR-30: any change to MIX's or MIX_TRACKS's
+    entry reads as breaking in `si contract-diff`. MIX_AT is the MIX_TRACKS fold (levels with `pan?`, no duck, no
+    languages) plus a required `starts: [seconds]`, one per input, `starts[0]` = 0 (input 0 is the programme and sets
+    the duration). MIX and MIX_TRACKS are byte for byte what they were: the same request gives the same output bytes
+    (measured, sha256 equal against main for a MIX and a MIX_TRACKS).
+  - *Choices.* A cue's `file_offset` is not a MIX_AT field: TRIM the effect first (a TRIM is already exact). An input
+    is referenced once per operation, so each cue is its own track over the effect's source, and more than 8 cues
+    (`MAX_MIX_INPUTS`) are several MIX_ATs folded by a MIX. A start at or after the end of the programme is refused at
+    planning (`INVALID_TIME_RANGE`), as is `starts[0]` other than 0; a muted input is not checked.
+  - *Measured* (tests/test_mix_starts.py, ffmpeg-skill 4.27.0, FFmpeg 6.1): a silent 6 s programme with a 0.2 s 2 kHz
+    effect at starts 0.97 / 2.4 / 4.7 s: the first sample of each effect at round(start x 48000) = 46560 / 115200 /
+    225600 exactly (0 samples of error), each at the cue's gain (-12.02 / -18.02 / -6.02 dBFS peak), the output
+    digitally silent between and before the effects. With a real `sound-design sfx-cues` sheet (three cuts, one
+    emphasis; a peak-aligned whoosh and an onset-aligned pop): the pop's onset sample is 153600 = 3.2 s exactly and
+    every cue peaks at -12.0 dBFS as the sheet's level says; the whoosh's envelope peak was not measured to the sample
+    (its argmax is within one cycle of an 800 Hz tone, 1.6 ms).
+  - *Contract.* Additive: one operation (`MIX_AT`, capability `audio.mix_at`) and `in_process` keys.
+    `si contract-diff`: additive, minor.
