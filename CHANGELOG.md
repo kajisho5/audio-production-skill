@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.6.0 - 2026-11-29
+
+- feat: MIX_AT (each input placed at a start time on the programme's timeline, for a cue sheet's effects) (#53) (ca5d83d)
+- docs: MATCH_REFERENCE (roadmap step 7) is blocked on ffmpeg-skill EQ and band measurement (#52) (a6a1a2c)
+
 ## v1.5.1 - 2026-11-26
 
 - fix: MIX_TRACKS with one language writes one tagged track instead of failing (#51) (2aca001)
