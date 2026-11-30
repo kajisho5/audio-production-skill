@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.6.1 - 2026-11-30
+
+- build(deps): bump release-drafter/release-drafter from 7.10.0 to 7.11.0 (#46) (a2c8051)
+
 ## v1.6.0 - 2026-11-29
 
 - feat: MIX_AT (each input placed at a start time on the programme's timeline, for a cue sheet's effects) (#53) (ca5d83d)
