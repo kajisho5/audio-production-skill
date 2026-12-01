@@ -25,7 +25,7 @@ from .errors import AudioError
 from .fillers import effective_lexicon, match_fillers, opt_in_hits, removal_ranges
 from .graph import Node, OperationGraph
 from .model import CHANNEL_LAYOUTS, INTERMEDIATE_FORMAT, OUTPUT_FORMATS, AudioRequest, TimeRange, parse_request
-from . import pcm
+from . import matching, pcm
 from .security import PathPolicy
 from .timeline import AudioSegment, apply_silence_rules, base_segments, complement, concat, cut, fade_ranges, mix, total_duration, trim
 
@@ -72,14 +72,19 @@ TOOL_FOR: Dict[str, Tuple[str, List[str]]] = {
     "MIX_AT": ("audio", ["filter:amix"]),
     "LANGUAGE_MIX": ("audio", ["filter:amix"]),               # graph node of one language mix of a MIX_TRACKS with languages
     "LANGUAGE_TRACKS": ("audio", []),                         # graph node of a MIX_TRACKS with languages: one track per language (--track)
+    "MATCH_REFERENCE": ("audio", ["filter:equalizer", "filter:alimiter"]),   # measured by loudness, changed by audio (ADR-33)
     "EXPORT": ("audio", []),
 }
+# ffmpeg-skill flags a MATCH_REFERENCE needs beyond FLAGS_USED (4.37: #804 EQ, #805 bands / stereo width, #806 true-peak limiter)
+MATCH_FLAGS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (("loudness", ("measure_only", "bands", "stereo_width")), ("audio", ("eq_file", "limit_mode")))
 TRACK_FLAGS = ("track", "track_name", "track_lang")           # ffmpeg-skill/audio flags a track set needs (4.x, #420)
 TRACK_SET_SUFFIX = ".mkv"                                     # intermediate of a track set: Matroska, PCM tracks
 # the input of every --track call: an FFmpeg metadata file with no stream, so ffmpeg-skill/audio adds no sound of its
 # own and every language mix is one --track (ADR-31); written in the work directory, removed after the call
 NO_STREAM_INPUT = ";FFMETADATA1\n"
 NO_STREAM_SUFFIX = ".nostreams.ffmeta"
+MATCH_LEVEL_ATTEMPTS = 4               # MATCH_REFERENCE level stage: the first run, then a lower limiter ceiling or one corrected gain
+MATCH_CURVE_SUFFIX = ".eqcurve.json"   # a MATCH_REFERENCE's EQ curve (--eq-file), in the work directory, removed after the node
 
 
 def track_argv_problem(args: List[str]) -> Optional[str]:
@@ -410,6 +415,16 @@ class Executor:
                 if ch not in (1, 2):
                     raise AudioError("INVALID_CHANNEL_LAYOUT", f"{where}: AUTOMIX input {k} has {ch} channels; it takes one microphone per input (1 or 2 channels)",
                                      {"input": k, "channels": ch})
+        elif node.type == "MATCH_REFERENCE":
+            # every stage runs through ffmpeg-skill: refused here (dry run included) with the flags the located one lacks
+            info = self.skill.info()
+            missing = [f"{tool}.{f}" for tool, flags in MATCH_FLAGS for f in flags if not info.takes_flag(tool, f)]
+            if missing:
+                raise AudioError("TOOL_ERROR", f"{where}: MATCH_REFERENCE needs " + ", ".join(f"ffmpeg-skill/{m.split('.')[0]} --{m.split('.')[1].replace('_', '-')}" for m in missing)
+                                 + f", which the located ffmpeg-skill ({info.version}) does not declare",
+                                 {"reason": "ffmpeg_skill_flag_missing", "feature": "MATCH_REFERENCE", "missing_flags": missing, "ffmpeg_skill_version": info.version},
+                                 retryable=False)
+            st.segments = list(ins[0].segments)          # the target's timeline; the reference only lends its numbers
         elif node.type == "LANGUAGE_TRACKS":
             self._require_flags("audio", TRACK_FLAGS, where, "MIX_TRACKS languages (one track per language)")
             st.segments = list(ins[0].segments)
@@ -562,7 +577,8 @@ class Executor:
     def sidecars(out_path: Path) -> List[Path]:
         """Temporary files a node may create next to its intermediate (decoded copy, MIX fold steps)."""
         base = str(out_path)[:-4]
-        return [Path(f"{base}.{kind}{k}.wav") for kind in ("mix", "am", "panc", "dly", "pan") for k in range(0, 8)] + [Path(base + NO_STREAM_SUFFIX)]
+        return ([Path(f"{base}.{kind}{k}.wav") for kind in ("mix", "am", "panc", "dly", "pan", "lvl") for k in range(0, 8)] + [Path(base + NO_STREAM_SUFFIX)]
+                + [Path(base + ".eq.wav"), Path(base + MATCH_CURVE_SUFFIX)])
 
     def _argv(self, st: NodeState, states: Dict[str, NodeState], sources: Dict[str, Dict[str, Any]], out_path: Path) -> List[Tuple[str, List[str]]]:
         """One or more ffmpeg-skill invocations (tool, argv without the script and --json) for this node. Every value
@@ -820,7 +836,9 @@ class Executor:
             loudness_data: Optional[Dict[str, Any]] = None
             if node.type == "LANGUAGE_TRACKS":
                 self._write_track_input(node)
-            for tool, args in self._argv(st, states, sources, out_path):
+            if node.type == "MATCH_REFERENCE":
+                self._execute_match(st, states, sources, out_path, timeout)
+            for tool, args in ([] if node.type == "MATCH_REFERENCE" else self._argv(st, states, sources, out_path)):
                 if tool == "pcm":
                     self._run_pcm(st, args)
                     continue
@@ -859,6 +877,123 @@ class Executor:
                                         "tool": f"ffmpeg-skill/{st.tool}", "tool_versions": dict(self.tool_versions),
                                         "skill": SKILL_ID, "skill_version": VERSION}, indent=2, sort_keys=True), encoding="utf-8")
         st.status = "completed"
+
+    def _match_measure(self, st: NodeState, path: str, grid: Optional[str], timeout: Optional[float], what: str) -> Dict[str, Any]:
+        """ffmpeg-skill/loudness --measure-only (with --bands GRID --stereo-width when `grid`): one file's numbers for MATCH_REFERENCE."""
+        run = self.skill.run_tool("loudness", [path, "--measure-only", *(["--bands", grid, "--stereo-width"] if grid else [])], timeout)
+        st.seconds += run.seconds
+        st.tool_commands += run.commands
+        doc = run.data if isinstance(run.data, dict) else {}
+        if matching.loudness_numbers(doc)["integrated_lufs"] is None or (grid and not matching.band_levels(doc)):
+            raise AudioError("INVALID_INPUT" if what in ("reference", "target") else "VALIDATION_ERROR",
+                             f"MATCH_REFERENCE {st.node.node_id}: the {what} has no measurable " + ("integrated loudness (silent?)" if grid is None or matching.band_levels(doc)
+                                                                                                    else "band levels"),
+                             {"reason": "not_measurable", "which": what, "path": path})
+        return doc
+
+    def _execute_match(self, st: NodeState, states: Dict[str, NodeState], sources: Dict[str, Dict[str, Any]], out_path: Path, timeout: Optional[float]) -> None:
+        """MATCH_REFERENCE (ADR-33): measure the reference (input 1) and the target (input 0) the same way, EQ the target with the
+        curve matching.match_curve builds (ffmpeg-skill/audio --eq-file), measure it, set its level with a gain and -- only when
+        that gain would pass the limit -- a true-peak limiter (ffmpeg-skill/audio --gain --limit --limit-mode true-peak), and
+        measure the result. With the limiter a level still off by more than tolerance_lufs gets one corrected gain. The
+        output is refused (VALIDATION_ERROR) off the level target or over the true-peak limit."""
+        p, node = st.node.parameters, st.node
+        grid, limit = p["grid"], p["true_peak_db"]
+        what = f"MATCH_REFERENCE {node.node_id}"
+        target_st = states[node.inputs[0]]
+        target_path, reference_path = self._artifact_path(target_st, sources), self._artifact_path(states[node.inputs[1]], sources)
+        ref_doc = self._match_measure(st, reference_path, grid, timeout, "reference")
+        before_doc = self._match_measure(st, target_path, grid, timeout, "target")
+        ref, before = matching.loudness_numbers(ref_doc), matching.loudness_numbers(before_doc)
+        rate = float(target_st.artifact.sample_rate if target_st.artifact else 0) or 48000.0
+        rows = matching.match_curve(matching.band_levels(ref_doc), matching.band_levels(before_doc), grid, p["max_band_gain_db"], rate)
+        clipped = ref["true_peak_dbtp"] is not None and ref["true_peak_dbtp"] >= matching.CLIPPED_TRUE_PEAK_DBTP
+        if clipped:
+            self.warnings.append(f"{what}: the reference is clipped (true peak {ref['true_peak_dbtp']} dBTP); its peak level is not copied, "
+                                 f"the output is held at or under {limit} dBTP")
+        report: Dict[str, Any] = {
+            "grid": grid, "max_band_gain_db": p["max_band_gain_db"], "loudness_target": p["loudness_target"], "true_peak_db": limit, "tolerance_lufs": p["tolerance_lufs"],
+            "measured_by": f"ffmpeg-skill/loudness --measure-only --bands {grid} --stereo-width",
+            "reference": {**ref, "clipped": clipped, "stereo_width": matching.stereo_width(ref_doc)},
+            "target_before": {**before, "stereo_width": matching.stereo_width(before_doc)}}
+        st.measurements["match_reference"] = report
+        base = str(out_path)[:-4]
+        curve = matching.curve_document(rows, grid)
+        eq_path = target_path
+        report["eq"] = {"applied": bool(curve["gains_db"]), "gains_db": curve["gains_db"]}
+        if curve["gains_db"]:
+            curve_path = Path(base + MATCH_CURVE_SUFFIX)
+            curve_path.write_text(json.dumps(curve, sort_keys=True), encoding="utf-8")
+            run = self.skill.run_tool("audio", [target_path, "--eq-file", str(curve_path), "-o", base + ".eq.wav"], timeout)
+            st.seconds += run.seconds
+            st.tool_commands += run.commands
+            report["eq"]["ffmpeg_skill"] = {"bands": run.data.get("eq"), "curve": run.data.get("eq_curve")}
+            eq_path = base + ".eq.wav"
+        eq = matching.loudness_numbers(self._match_measure(st, eq_path, None, timeout, "equalised target"))
+        level_target = float(ref["integrated_lufs"]) if p["loudness_target"] == "reference" else float(p["target_lufs"])  # type: ignore[arg-type]
+        gain, limiter, ceiling = matching.level_stage(float(eq["integrated_lufs"]), eq["true_peak_dbtp"], level_target, limit)  # type: ignore[arg-type]
+        level: Dict[str, Any] = {"target_lufs": level_target, "equalised": eq, "limiter": limiter, "limiter_ceiling_dbtp": round(ceiling, 3) if limiter else None, "attempts": []}
+        report["level"] = level
+        after_doc: Dict[str, Any] = {}
+        attempt_path = ""
+        corrected = False
+        for attempt in range(MATCH_LEVEL_ATTEMPTS):
+            attempt_path = f"{base}.lvl{attempt}.wav"
+            args = [eq_path, "--gain", fmt_db(gain)] + (["--limit", "--limit-mode", "true-peak", "--limit-ceiling", fmt_db(ceiling)] if limiter else [])
+            run = self.skill.run_tool("audio", args + ["-o", attempt_path], timeout)
+            st.seconds += run.seconds
+            st.tool_commands += run.commands
+            after_doc = self._match_measure(st, attempt_path, grid, timeout, "output")
+            now = matching.loudness_numbers(after_doc)
+            level["attempts"].append({"gain_db": round(gain, 3), "limiter_ceiling_dbtp": round(ceiling, 3) if limiter else None,
+                                      "integrated_lufs": now["integrated_lufs"], "true_peak_dbtp": now["true_peak_dbtp"]})
+            off = level_target - float(now["integrated_lufs"])  # type: ignore[arg-type]
+            tp_now = now["true_peak_dbtp"]
+            if attempt == MATCH_LEVEL_ATTEMPTS - 1:
+                break
+            if tp_now is None or tp_now > limit:
+                # over the limit (a limiter driven hard overshoots its ceiling): the ceiling goes down by the overshoot and a margin
+                ceiling = max(-24.0, (ceiling if limiter else limit - matching.TRUE_PEAK_MARGIN_DB) - ((tp_now if tp_now is not None else limit) - limit)
+                              - matching.TRUE_PEAK_MARGIN_DB)
+                limiter = True
+            elif limiter and abs(off) > p["tolerance_lufs"] and not corrected:
+                gain += off          # the limiter took some of the loudness: one corrected gain, never more
+                corrected = True
+            else:
+                break
+            self._remove_partial(Path(attempt_path))
+        level["limiter"] = limiter
+        level["limiter_ceiling_dbtp"] = round(ceiling, 3) if limiter else None
+        os.replace(attempt_path, out_path)
+        after = matching.loudness_numbers(after_doc)
+        after_bands = matching.band_levels(after_doc)
+        report["target_after"] = {**after, "stereo_width": matching.stereo_width(after_doc)}
+        report["level_offset_lu"] = round(after["integrated_lufs"] - ref["integrated_lufs"], 2) if after["integrated_lufs"] is not None and ref["integrated_lufs"] is not None else None
+        report["bands"] = [{"centre_hz": r["centre_hz"], "reference_db": r["reference_db"], "before_db": r["target_db"], "after_db": after_bands.get(r["centre_hz"]),
+                            "after_minus_reference_db": round(after_bands[r["centre_hz"]] - r["reference_db"], 2)
+                            if after_bands.get(r["centre_hz"]) is not None and r["reference_db"] is not None else None,
+                            "gain_db": r["gain_db"], **({"asked_db": r["asked_db"], "limited": r["limited"]} if r["matched"] else {}),
+                            "matched": r["matched"], **({"reason": r["reason"]} if "reason" in r else {})} for r in rows]
+        got, tp = after["integrated_lufs"], after["true_peak_dbtp"]
+        details = {"measured_lufs": got, "target_lufs": level_target, "tolerance_lufs": p["tolerance_lufs"], "measured_true_peak_dbtp": tp, "true_peak_db": limit}
+        if got is None or abs(got - level_target) > p["tolerance_lufs"]:
+            raise AudioError("VALIDATION_ERROR", f"{what}: measured {got} LUFS is not within {p['tolerance_lufs']} LU of {level_target} LUFS"
+                             + (" (the true-peak limiter took the rest: the target cannot be this loud under the limit)" if limiter else ""),
+                             {"reason": "loudness_off_target", **details})
+        if tp is None or tp > limit:
+            raise AudioError("VALIDATION_ERROR", f"{what}: true peak {tp} dBTP is above the limit {limit} dBTP", {"reason": "true_peak_exceeded", **details})
+
+    def _measure_delivered_match(self, st: NodeState, out: Any, target: Path, timeout: Optional[float]) -> Dict[str, Any]:
+        """A MATCH_REFERENCE's delivered file is measured again: a lossy encoder can move the true peak over the limit."""
+        run = self.skill.run_tool("loudness", [str(target), "--measure-only"], timeout)
+        doc = run.data if isinstance(run.data, dict) else {}
+        measured = self._loudness_numbers(next((doc[k] for k in ("result", "measured") if isinstance(doc.get(k), dict)), doc))
+        limit = st.node.parameters["true_peak_db"]
+        tp = measured.get("true_peak_dbtp")
+        if tp is None or not math.isfinite(tp) or tp > limit:
+            raise AudioError("VALIDATION_ERROR", f"output {out.output_id!r} (MATCH_REFERENCE {st.node.node_id}, {out.format}): true peak {tp} dBTP is above the limit {limit} dBTP",
+                             {"reason": "true_peak_exceeded", "measured_true_peak_dbtp": tp, "true_peak_db": limit, "format": out.format})
+        return {"measured_by": "ffmpeg-skill/loudness --measure-only (delivered file)", "true_peak_db": limit, **measured, "seconds": run.seconds, "commands": list(run.commands)}
 
     def _check_tracks(self, st: NodeState, data: Dict[str, Any], where: Optional[str] = None) -> List[Dict[str, Any]]:
         """The tracks ffmpeg-skill/audio --track reports writing (`tracks`: index, title, language, duration), checked
@@ -1156,7 +1291,8 @@ class Executor:
             export_state = NodeState(Node(f"output:{out.output_id}", "EXPORT", [st.node.node_id]), stable_hash({"export": st.identity, "format": out.format}))
             export_state.segments = st.segments
             art = self._validate_artifact(target, export_state, expected_channels=st.artifact.channels if st.artifact else None, expect=out.expect, fmt=out.format)
-            delivered = self._measure_delivered(st, out, target, timeout) if st.node.type == "LOUDNESS_VERSION" else None
+            delivered = (self._measure_delivered(st, out, target, timeout) if st.node.type == "LOUDNESS_VERSION" else
+                         self._measure_delivered_match(st, out, target, timeout) if st.node.type == "MATCH_REFERENCE" else None)
             if st.node.type == "STEM":
                 stem = st.measurements.get("stem") or {}
                 samples = round(art.duration * art.sample_rate)

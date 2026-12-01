@@ -6,7 +6,7 @@ Read this first; do not rely on conversation history. Current state and next tas
 
 A deterministic **audio production execution Skill** of the kajisho5 video production ecosystem (README "What it is,
 and what it is not"). It executes a typed operation graph (GAIN, TRIM, CUT, SILENCE_REMOVE, FILLER_REMOVE, FADE_IN/OUT, NORMALIZE,
-LOUDNESS_SET (several delivery loudness versions), MIX (with duck), STEMS (stem files that sum to the mix), CONCAT, MONO, STEREO, DOWNMIX, NOISE_REDUCTION, DYNAMICS, VOICE_CLEANUP, AUTOMIX (gain-sharing mix of microphone inputs), MIX_TRACKS (pan per input, language-tagged tracks), MIX_AT (inputs placed at start times: a cue sheet's effects)) through **ffmpeg-skill**'s public contract (any version that declares the tools and flags it uses)
+LOUDNESS_SET (several delivery loudness versions), MIX (with duck), STEMS (stem files that sum to the mix), CONCAT, MONO, STEREO, DOWNMIX, NOISE_REDUCTION, DYNAMICS, VOICE_CLEANUP, AUTOMIX (gain-sharing mix of microphone inputs), MIX_TRACKS (pan per input, language-tagged tracks), MIX_AT (inputs placed at start times: a cue sheet's effects), MATCH_REFERENCE (mastered to a reference track: band EQ, level, true-peak limiter)) through **ffmpeg-skill**'s public contract (any version that declares the tools and flags it uses)
 and reports validated artifacts with provenance. It is not an agent, not a measurement skill, not ffmpeg-skill.
 
 ## Boundaries that must hold
@@ -26,7 +26,7 @@ and reports validated artifacts with provenance. It is not an agent, not a measu
 `src/audio_production/`: `model` (request schema, operation parameter schemas), `fillers` (FILLER_REMOVE matching /
 range arithmetic, pure), `security` (path policy), `graph`,
 `timeline`, `adapter` (ffmpeg-skill boundary), `executor`, `doctor`, `contract`, `contract_check`, `cli`, `errors`,
-`canonical`, `pcm` (in-process sample arithmetic). `tests/`: unit, security, contract (with `tests/contract/contract.json` pinned), integration (real
+`canonical`, `pcm` (in-process sample arithmetic), `matching` (MATCH_REFERENCE's EQ curve and level stage from measured numbers, pure). `tests/`: unit, security, contract (with `tests/contract/contract.json` pinned), integration (real
 audio through the real ffmpeg-skill; nothing skipped). `docs/`: architecture, security, ffmpeg-skill (observed
 behaviours and gaps), contract (pinned blocks / drift), testing, decisions (ADRs), STATE.
 

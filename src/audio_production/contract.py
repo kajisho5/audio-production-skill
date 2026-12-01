@@ -8,7 +8,8 @@ from typing import Any, Dict, List
 from . import CONTRACT_SCHEMA_VERSION, DOCTOR_SCHEMA_VERSION, PACKAGE_NAME, REQUEST_SCHEMA_VERSION, RESPONSE_SCHEMA_VERSION, SKILL_ID, VERSION
 from .adapter import FLAGS_USED, KNOWN_CONTRACT_VERSIONS, OPTIONAL_FLAGS_USED, SUPPORTED_CONTRACT_VERSION, TOOLS_USED
 from .errors import ERROR_CODES, ERROR_TABLE, EXIT_CODES
-from .executor import CLEANUP_POLICIES, DURATION_TOLERANCE, TOOL_FOR, TRACK_FLAGS, WORK_DIR_NAME
+from .executor import CLEANUP_POLICIES, DURATION_TOLERANCE, MATCH_FLAGS, TOOL_FOR, TRACK_FLAGS, WORK_DIR_NAME
+from . import matching
 from .pcm import HOP_SECONDS
 from .fillers import LEXICON_PRESETS, MAX_RUN_TOKENS, OPT_IN_LISTS, RUN_MAX_GAP
 from .model import (AUTOMIX_CHANNEL_FIELDS, LANGUAGE_FIELDS, MAX_LANGUAGES, TRACK_SET_FORMATS, CHANNEL_LAYOUTS, DUCK_FIELDS, LOUDNESS_PROFILES, LOUDNESS_VERSION_FIELDS, MAX_LOUDNESS_VERSIONS, MAX_STEMS, STEM_ROLES, DYNAMICS_STAGES, FORBIDDEN_KEYS, MAX_LEXICON_WORDS, MAX_WORDS, TRANSCRIPT_SCHEMA, ID_RE, INTERMEDIATE_FORMAT, MAX_CONCAT_INPUTS, MAX_MIX_INPUTS, OPERATION_TYPES,
@@ -30,6 +31,7 @@ CAPABILITY_IDS: Dict[str, str] = {
     "DYNAMICS": "audio.dynamics", "CONCAT": "audio.concat", "VOICE_CLEANUP": "audio.voice_cleanup",
     "FILLER_REMOVE": "audio.filler_remove", "LOUDNESS_SET": "audio.loudness_set", "STEMS": "audio.stems",
     "AUTOMIX": "audio.automix", "MIX_TRACKS": "audio.mix_tracks", "MIX_AT": "audio.mix_at",
+    "MATCH_REFERENCE": "audio.match_reference",
 }
 
 
@@ -203,6 +205,26 @@ def skill_contract() -> Dict[str, Any]:
                             "set_reference": "op:<op_id> (one audio track per language, in order, each named and tagged)", "set_formats": list(TRACK_SET_FORMATS),
                             "ffmpeg_skill_flags": [f"audio.{f}" for f in TRACK_FLAGS], "response_key": "language_tracks",
                             "per_output": "outputs[].tracks: language_id, language, title, index, duration as ffmpeg-skill reported writing them"},
+        "match_reference": {"operation": "MATCH_REFERENCE", "inputs": "input 0 the target (its timeline is the output's), input 1 the reference (measured only)",
+                            "measurement": "both files and the output: ffmpeg-skill/loudness --measure-only --bands <grid> --stereo-width (integrated loudness, loudness "
+                                           "range, true peak, unweighted band levels over gated blocks, L/R correlation and side-to-mid)",
+                            "curve": "per band: reference - target, the mean over the matched bands removed (the level is set afterwards); third_octave smoothed with "
+                                     "neighbour weights 1, 2, 1; each band clamped to +-max_band_gain_db; applied as an ffmpeg-skill/audio --eq-file curve",
+                            "band_not_matched": f"gain 0 when either file has no level for the band, when it is more than {matching.BAND_FLOOR_DB:g} dB below that "
+                                                f"file's loudest band, or when its centre is above {matching.EQ_NYQUIST_SHARE:g} x the target's sample rate",
+                            "level": "gain = level target - the equalised target's integrated loudness (ffmpeg-skill/audio --gain); a true-peak limiter "
+                                     f"(--limit --limit-mode true-peak, ceiling true_peak_db - {matching.TRUE_PEAK_MARGIN_DB:g}) only when that gain would bring "
+                                     "the true peak within that margin of the limit; every result is measured: over the limit, the run is made again with the "
+                                     "limiter's ceiling lowered by the overshoot and the margin; with the limiter, one corrected gain when the level is still "
+                                     "off by more than tolerance_lufs; at most 4 runs",
+                            "verification": "the output within tolerance_lufs of the level target and at or under true_peak_db (no slack), and every delivered "
+                                            "output at or under true_peak_db, else VALIDATION_ERROR",
+                            "clipped_reference": f"true peak at or above {matching.CLIPPED_TRUE_PEAK_DBTP:g} dBTP: reported (reference.clipped, a warning); its "
+                                                 "peak is never copied",
+                            "report": "measurements.match_reference: reference, target_before, target_after (loudness numbers, stereo width), bands[] "
+                                      "(reference / before / after level, gain, asked, limited, matched), eq, level",
+                            "ffmpeg_skill_flags": [f"{tool}.{f}" for tool, flags in MATCH_FLAGS for f in flags],
+                            "without_flags": "refused at planning: TOOL_ERROR, reason ffmpeg_skill_flag_missing, details.missing_flags"},
         "cleanup": {"cli_flag": "--cleanup", "policies": list(CLEANUP_POLICIES), "default": "keep",
                     "scope": f"regular files directly inside <workspace>/{WORK_DIR_NAME}/<project_id>/ after a fully successful run; never on failure, never outputs",
                     "response_key": "cleanup", "note": "operator-level (CLI), deliberately not a request option: the request block is pinned by consumers"},

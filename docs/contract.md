@@ -16,8 +16,15 @@ until it re-pins. `contract_check.PINNED_BLOCKS` is that list plus `operations` 
 | change | classification | what it means |
 |---|---|---|
 | a value inside a pinned block, an operation's pinned field, a removed operation, a removed key anywhere, the schema id | **breaking** | agents must re-verify and re-pin; bump `version` |
-| an operation added | **breaking** (for pinning agents) | they cannot use it before re-pinning; bump `version` |
+| an operation added | **additive** (`si contract-diff`: item-added, minor) | a pinning agent keeps working and cannot use the operation before it re-pins (see below) |
 | a new top-level key outside the pinned blocks, or a change inside such a key | **additive** | allowed within a version (this is how `provides` arrived in 0.1.0) |
+
+How video-production-agent reads a new operation (checked 2026-12-01 for MATCH_REFERENCE against its main): its
+`contract_breaking_drift` (`skill_process.breaking_drift`) marks the Skill MISSING only for a change in a fatal key or an
+operation the pin relies on disappearing; an operation that is installed but not pinned, `tools`, `ffmpeg_skill` and
+`version` are reported by `contract_drift` and never gate. Its `SUPPORTED_SKILL_VERSIONS` gate takes `X.Y.` prefixes, so
+a new minor release is outside it until `scripts/repin.py update` (the re-pin workflow) classifies the release with
+`si contract-diff` and, for none / additive, widens the gate and moves the pin itself ("widen").
 
 `version` itself is a pinned block: bumping it is a breaking event for the agent's pin. Coordinate a bump with a
 re-pin in video-production-agent (its `contract_0.1.0.json` and `SUPPORTED_SKILL_VERSIONS`).
