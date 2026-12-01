@@ -168,6 +168,10 @@ AUDIO_STREAM_PARAM: Dict[str, Any] = {"type": _INT, "required": False, "min": 0,
                                        "description": "0-based index of the input's audio stream to process (ffmpeg-skill audio.py --audio-stream; "
                                                        "probe lists a source's streams under audio_streams); ffmpeg-skill refuses an index the input does not have"}
 
+# MATCH_REFERENCE (ADR-33): the band grids ffmpeg-skill/loudness --bands measures in, and where the output's loudness comes from
+MATCH_GRIDS = ("octave", "third_octave")
+MATCH_LOUDNESS_TARGETS = ("reference", "stated")
+
 # MIX_AT `starts`: the second each input's sound begins on the mix's timeline (a cue sheet's cue times: an effect placed at a
 # moment of the programme), ADR-32. A new operation beside MIX / MIX_TRACKS, whose contract entries stay as they are.
 MAX_START_SECONDS = 86400.0
@@ -287,6 +291,23 @@ OPERATION_TYPES: Dict[str, Dict[str, Any]] = {
         "crossfade": {"type": _NUM, "required": False, "min": 0.0, "max": 30.0, "default": 0.0, "description": "seconds of acrossfade between clips (0 = butt join)"},
         "sample_rate": {"type": _INT, "required": False, "enum": list(SAMPLE_RATES), "description": "output sample rate (omit: the first input's)"},
         "channels": {"type": _INT, "required": False, "enum": [1, 2, 6, 8], "description": "output channel count (omit: the widest input)"}}},
+    "MATCH_REFERENCE": {"description": "Master input 0 (the target) to input 1 (a reference track the caller supplies): both are measured the same way (integrated loudness, "
+                                       "loudness range, true peak, the average level per fixed band, stereo width; ffmpeg-skill/loudness --measure-only --bands "
+                                       "--stereo-width), then a smooth EQ curve limited to max_band_gain_db per band (ffmpeg-skill/audio --eq-file), a gain to the "
+                                       "reference's loudness or to a stated target and, only when that gain would pass the limit, a true-peak limiter "
+                                       "(ffmpeg-skill/audio --gain --limit --limit-mode true-peak); the output is measured again. The output is input 0's timeline; "
+                                       "the reference only lends its numbers. A clipped reference (true peak at or above 0 dBTP) is reported and its peak is never "
+                                       "copied: the output stays at or under true_peak_db", "inputs": (2, 2), "parameters": {
+        "grid": {"type": _STR, "required": True, "enum": list(MATCH_GRIDS), "description": "the fixed bands both files are measured in and the curve is built on (no default)"},
+        "max_band_gain_db": {"type": _NUM, "required": True, "min": 0.0, "max": 24.0,
+                             "description": "no band of the EQ curve is boosted or cut by more than this, dB (clamped, reported per band; no default)"},
+        "loudness_target": {"type": _STR, "required": True, "enum": list(MATCH_LOUDNESS_TARGETS),
+                            "description": "reference: the output's integrated loudness is the reference's; stated: it is target_lufs (a delivery target). No default"},
+        "target_lufs": {"type": _NUM, "required": False, "min": -70.0, "max": -5.0, "description": "integrated loudness of the output in LUFS; with loudness_target stated only"},
+        "true_peak_db": {"type": _NUM, "required": True, "min": -20.0, "max": 0.0,
+                         "description": "the output's true peak never exceeds this, dBTP (measured, no slack); a limiter runs only when the gain would pass it. No default"},
+        "tolerance_lufs": {"type": _NUM, "required": True, "min": 0.0, "max": 10.0,
+                           "description": "the output's measured integrated loudness must be within this of the level target (LU), else VALIDATION_ERROR"}}},
 }
 
 # declared, not implemented: ffmpeg-skill's public contract has no tool for them (docs/ffmpeg-skill.md)
@@ -794,6 +815,10 @@ def validate_parameters(op_type: str, params: Any, n_inputs: int, where: str) ->
         k = out["duck"]["input"]
         if out["levels"][0]["mute"] or out["levels"][k]["mute"]:
             raise AudioError("INVALID_REQUEST", f"{where}.duck: input 0 (the key) and input {k} (the ducked bed) must not be muted", {"field": f"{where}.duck"})
+    if op_type == "MATCH_REFERENCE" and (out["loudness_target"] == "stated") != ("target_lufs" in out):
+        raise AudioError("INVALID_REQUEST", f"{where}: " + ("loudness_target stated needs target_lufs (there is no default)" if out["loudness_target"] == "stated"
+                                                            else "target_lufs is for loudness_target stated; with reference the output takes the reference's loudness"),
+                         {"field": f"{where}.target_lufs", "reason": "ambiguous_target"})
     if op_type == "FILLER_REMOVE" and ("words" in d) == ("transcript" in d):
         raise AudioError("INVALID_REQUEST", f"{where}: FILLER_REMOVE takes exactly one of words / transcript (word timestamps are required)",
                          {"field": where, "reason": "word_timestamps_missing" if "words" not in d else "ambiguous_word_source"})

@@ -27,6 +27,9 @@ Which ffmpeg-skill tools are used, and for what (docs/ffmpeg-skill.md):
             --json response (ffmpeg-skill >= 0.12.0); only when a release has no `result` is the output measured by
             a second --measure-only call (detected from the contract, ADR-15)
   join      CONCAT (--transition none | fade --duration, --sample-rate, --channels)
+  MATCH_REFERENCE  loudness --measure-only --bands GRID --stereo-width (reference, target, output; the equalised target without
+            --bands), audio --eq-file (the curve, a JSON file in the work directory), audio --gain [--limit --limit-mode
+            true-peak --limit-ceiling] (ADR-33)
 
 TRIM/CUT/SILENCE_REMOVE (cut.py), NORMALIZE (loudness.py) and CONCAT (join.py) have no --audio-stream flag in
 ffmpeg-skill (0.12.0 CHANGELOG: combining separate files is "a different problem shape"); MIX does not get one
@@ -82,12 +85,17 @@ FLAGS_USED: Dict[str, Tuple[str, ...]] = {
 #   audio.track, audio.track_name, audio.track_lang
 #                          a MIX_TRACKS with languages written as one track per language (ffmpeg-skill 4.x, #420); a language
 #                          mix alone needs nothing. Absent: an output of the track set is refused at planning (ADR-30).
+#   audio.eq_file, audio.limit_mode, loudness.bands, loudness.stereo_width
+#                          MATCH_REFERENCE (ffmpeg-skill 4.37, #804 / #805 / #806): the bands and stereo width of the reference
+#                          and the target, the EQ curve as an --eq-file, and the true-peak limiter. Absent: a MATCH_REFERENCE is
+#                          refused at planning with the missing flags (ADR-33); nothing else needs them.
 #   cut.declick_ms         FILLER_REMOVE.declick_ms (fade at each --segments join); a value above 0 is refused at
 #                          planning when undeclared, 0 or omitted needs nothing (ADR-18).
 OPTIONAL_FLAGS_USED: Dict[str, Tuple[str, ...]] = {
-    "audio": ("overwrite", "duck", "duck_amount", "duck_threshold", "duck_attack", "duck_release", "replace", "track", "track_name", "track_lang"),
+    "audio": ("overwrite", "duck", "duck_amount", "duck_threshold", "duck_attack", "duck_release", "replace", "track", "track_name", "track_lang",
+              "eq_file", "limit_mode"),
     "cut": ("declick_ms",),
-    "loudness": ("measure_only",),
+    "loudness": ("measure_only", "bands", "stereo_width"),
 }
 _ENV_KEEP = ("PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "TERM",
              "SYSTEMROOT", "SYSTEMDRIVE", "PATHEXT", "COMSPEC", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "PROGRAMDATA")

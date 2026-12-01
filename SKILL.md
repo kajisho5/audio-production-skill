@@ -12,7 +12,7 @@ Machine interface: `audio-production run - --json` with a `audio-production/requ
 Rules for a calling agent:
 1. Measure first with media-analysis-skill (or ffmpeg-skill probe / loudness --measure-only); decide; then build a request.
 2. Give explicit, typed parameters: `NORMALIZE` needs `target_lufs` and `true_peak_db`; each `LOUDNESS_SET` version names a profile or states both, and the set needs `tolerance_lufs`; `SILENCE_REMOVE` needs the
-   ranges you decided to remove; `FILLER_REMOVE` needs word timestamps and a `lexicon`; `AUTOMIX` needs `window_ms` and `max_gain_rate_db_per_s`. This skill has no defaults for production values and never guesses.
+   ranges you decided to remove; `FILLER_REMOVE` needs word timestamps and a `lexicon`; `AUTOMIX` needs `window_ms` and `max_gain_rate_db_per_s`; `MATCH_REFERENCE` needs `grid`, `max_band_gain_db`, `loudness_target` (`target_lufs` when stated), `true_peak_db` and `tolerance_lufs`. This skill has no defaults for production values and never guesses.
 3. Never send commands, argv, filter strings or executable paths: the request is rejected.
 4. Keep outputs inside the workspace, never at an input path; set `overwrite: true` deliberately.
 5. Read `results[].status`, `outputs[].provenance` and `error` from the JSON; the exit code is 0 only when `ok` is true.

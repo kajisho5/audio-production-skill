@@ -468,3 +468,35 @@
     (its argmax is within one cycle of an 800 Hz tone, 1.6 ms).
   - *Contract.* Additive: one operation (`MIX_AT`, capability `audio.mix_at`) and `in_process` keys.
     `si contract-diff`: additive, minor.
+
+- **ADR-33 MATCH_REFERENCE: a target mastered to a reference track (roadmap step 7).**
+  - *Need.* Bring a programme to the sound of a reference the caller supplies: the same balance across the spectrum and
+    the same loudness (or a stated delivery target), under a true-peak limit.
+  - *Engine check* (ffmpeg-skill 4.37.3, FFmpeg 6.1). `loudness.py --measure-only --bands octave|third_octave
+    --stereo-width` (#805) gives the integrated loudness, LRA, true peak, unweighted band levels over gated blocks and the
+    L/R correlation / side-to-mid in one call; `audio.py --eq-file` (#804) takes a curve on the same grid and fits peaking
+    bands so that each band's response is the gain asked; `audio.py --limit --limit-mode true-peak` (#806) limits at 4x
+    the rate. Every stage runs through these; nothing is measured or filtered in this process (`matching.py` is
+    arithmetic on the measured numbers).
+  - *Choice.* Input 0 is the target (its timeline is the output's), input 1 the reference (measured only). The curve is
+    reference - target per band, the mean over the matched bands removed (the level is a separate stage), third-octave
+    smoothed 1-2-1, clamped to `max_band_gain_db`; a band missing in either file, 60 dB under that file's loudest band, or
+    above 0.45 x the target's rate gets 0 dB and says why. The level is `--gain` to the reference's loudness or
+    `target_lufs` (`loudness_target`), measured after the EQ; the true-peak limiter (ceiling `true_peak_db` - 0.1) runs only
+    when that gain would pass the limit, because both 4x round trips (the limiter's and loudnorm's) lower the 20 kHz band by
+    0.6..1.2 dB (docs/ffmpeg-skill.md). Every level run is measured: over the limit it runs again with the ceiling lowered by
+    the overshoot; with the limiter, one corrected gain if the level is off by more than `tolerance_lufs`; at most 4 runs.
+    The output is refused (`VALIDATION_ERROR`) off the level target or over the limit, and every delivered file is measured
+    against the limit as well. A reference whose true peak reaches 0 dBTP is reported (`reference.clipped`, a warning);
+    its peak is never copied. `--eq-max-gain` is not passed: it also counts the fitted gains, which exceed the curve near
+    Nyquist. No defaults: grid, max gain, loudness target, limit and tolerance are required.
+  - *Measured* (tests/test_match_reference.py fixture: 8 s stereo pink noise; the target is it with a low shelf -4 dB at
+    250 Hz, a high shelf +4 dB at 4 kHz and -6 dB): before, up to 9.96 dB off in a band and 4.25 LU quieter (-31.57 against
+    -27.32 LUFS); after, every one of the 30 third-octave bands within 0.20 dB, the integrated loudness -27.32 LUFS (0.00
+    LU), true peak -17.19 dBTP (limit -1), no limiter. A clipped reference (+4.27 dBTP, -11.44 LUFS): reported, the output
+    -11.44 LUFS at -1.68 dBTP. A stated -10 LUFS: the limiter ran (ceiling -1.1), -10.14 LUFS at -1.05 dBTP; -6 LUFS
+    cannot be reached under -1 dBTP and is refused with nothing written.
+  - *Requested from ffmpeg-skill* ([#842](https://github.com/kajisho5/ffmpeg-skill/issues/842)): a resampler pass band in the true-peak limiter and loudnorm stages that keeps the
+    20 kHz band; a true-peak limiter that holds its ceiling when driven hard (measured 0.4 dB over it).
+  - *Contract.* Additive: one operation (`MATCH_REFERENCE`, capability `audio.match_reference`), four optional ffmpeg-skill
+    flags, the `match_reference` key. `si contract-diff` (0.7.0): additive, minor.
