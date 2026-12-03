@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.7.0 - 2026-12-03
+
+- ci(release): push the release commit and tag atomically; count only tags main contains (#55) (bce8704)
+- feat: MATCH_REFERENCE (a target mastered to a reference track: band EQ, level, true-peak limiter; roadmap step 7) (#54) (28951b6)
+- build(deps): bump release-drafter/release-drafter/autolabeler (#47) (2fd78c1)
+- build(deps): bump release-drafter/release-drafter from 7.10.0 to 7.11.0 (#46) (a2c8051)
+
 ## v1.6.0 - 2026-11-29
 
 - feat: MIX_AT (each input placed at a start time on the programme's timeline, for a cue sheet's effects) (#53) (ca5d83d)
