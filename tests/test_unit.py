@@ -1,5 +1,6 @@
 """Unit tests: schema validation, timeline arithmetic, operation graph, deterministic ids, serialisation, path policy.
 No ffmpeg, no ffmpeg-skill, no media."""
+import json
 import os
 
 import pytest
@@ -550,6 +551,32 @@ def test_stems_parameters_and_graph():
     g = OperationGraph(parse_request(request_doc(ops, outputs=outs, tracks=tracks)).project)
     assert "op:s" not in g.nodes and g.nodes["op:s.m"].type == "STEM" and g.nodes["op:s.m"].inputs == ["track:t1", "track:t2"]
     assert g.nodes["op:s.m"].parameters == {"stems_op": "s", "stem_id": "m", "members": [1], "gains_db": [-6.0], "role": "music"}
+
+
+def test_a_segment_that_is_not_heard_still_sets_the_length():
+    from dataclasses import replace
+    from audio_production.timeline import heard
+    programme, bed = base_segments("a", 6.0), base_segments("b", 4.0)
+    stem = [replace(s, heard=s.input_index == 1) for s in mix([programme, bed])]
+    assert total_duration(stem) == 6.0 and [s.source_id for s in heard(stem)] == ["b"]
+    # operations after the stem still do not report it
+    assert [s.source_id for s in heard(trim(stem, TimeRange(1.0, 6.0)))] == ["b"]
+    assert [s.source_id for s in heard(mix([stem, base_segments("c", 6.0)]))] == ["b", "c"]
+    assert [s.source_id for s in heard(concat([stem, base_segments("c", 1.0)]))] == ["b", "c"]
+
+
+def test_a_manifest_of_an_earlier_schema_is_not_reused(tmp_path):
+    from audio_production.canonical import sha256_file
+    from audio_production.executor import MANIFEST_SCHEMA, Artifact, Executor, NodeState
+    from audio_production.graph import Node
+    wav, manifest = tmp_path / "n.wav", tmp_path / "n.json"
+    wav.write_bytes(b"audio")
+    art = Artifact(wav, 1.0, 1, 48000, "pcm_s16le", 5, sha256_file(str(wav)))
+    st = NodeState(Node("op:f", "FILLER_REMOVE", ["track:t1"]), "id", input_hashes=["h"])
+    ex = Executor(None, None)  # type: ignore[arg-type]
+    for schema, reused in (("audio-production/manifest@1", False), (MANIFEST_SCHEMA, True)):
+        manifest.write_text(json.dumps({"schema": schema, "operation_id": "id", "input_hashes": ["h"], "artifact": art.to_dict(), "measurements": {}}))
+        assert ex._reusable(st, wav, manifest) is reused, schema
 
 
 # ---- AUTOMIX (ADR-29) and MIX_TRACKS (ADR-30)

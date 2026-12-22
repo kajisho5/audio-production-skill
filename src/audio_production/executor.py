@@ -14,7 +14,7 @@ import json
 import math
 import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -27,12 +27,12 @@ from .graph import Node, OperationGraph
 from .model import CHANNEL_LAYOUTS, INTERMEDIATE_FORMAT, OUTPUT_FORMATS, AudioRequest, TimeRange, parse_request
 from . import matching, pcm
 from .security import PathPolicy
-from .timeline import AudioSegment, apply_silence_rules, base_segments, complement, concat, cut, fade_ranges, mix, total_duration, trim
+from .timeline import AudioSegment, apply_silence_rules, base_segments, complement, concat, cut, fade_ranges, heard, mix, total_duration, trim
 
 RESPONSE_SCHEMA_ID = f"{SKILL_ID}/response@{RESPONSE_SCHEMA_VERSION}"
 WORK_DIR_NAME = ".audio-production"
 DURATION_TOLERANCE = 0.1     # seconds; cuts are sample-accurate (--accurate), join / mix / export may differ by a codec frame
-MANIFEST_SCHEMA = f"{SKILL_ID}/manifest@1"
+MANIFEST_SCHEMA = f"{SKILL_ID}/manifest@2"   # @1 manifests may lack measurements.filler_remove.ambiguous (ADR-25): not reused
 # operator-level policy for <workspace>/.audio-production/<project_id>/ after a fully successful run (CLI --cleanup):
 #   keep           intermediates and manifests stay, so an identical re-run reuses them (default)
 #   intermediates  the project's work directory is removed once every output is exported and validated
@@ -136,7 +136,7 @@ class NodeState:
         d: Dict[str, Any] = {"node_id": self.node.node_id, "operation_id": self.identity, "type": self.node.type, "implicit": self.node.implicit,
                              "tool": f"ffmpeg-skill/{self.tool}" if self.tool else None, "required_capabilities": self.capabilities,
                              "inputs": list(self.node.inputs), "parameters": self.node.parameters, "status": self.status,
-                             "segments": [s.to_dict() for s in self.segments], "expected_duration": round(total_duration(self.segments), 6) if self.segments else None,
+                             "segments": [s.to_dict() for s in heard(self.segments)], "expected_duration": round(total_duration(self.segments), 6) if self.segments else None,
                              "input_hashes": self.input_hashes, "seconds": self.seconds}
         d["artifact"] = self.artifact.to_dict() if self.artifact else None
         d["tool_commands_observed"] = list(self.tool_commands)
@@ -441,7 +441,8 @@ class Executor:
             self._require_flags("loudness", ("measure_only",), where, "LOUDNESS_SET (measurement of every delivered version)")
             st.segments = list(ins[0].segments)
         elif node.type == "STEM":
-            st.segments = mix([i.segments for i in ins])          # the programme: input 0's duration, as MIX
+            # the programme: input 0's duration, as MIX; an input outside the stem's members is not heard in it
+            st.segments = [s if s.input_index in p["members"] else replace(s, heard=False) for s in mix([i.segments for i in ins])]
             if 0 not in p["members"]:
                 # a stem without input 0 is conformed to the programme through ffmpeg-skill/audio --replace (padded / trimmed)
                 self._require_flags("audio", ("replace",), where, "STEMS (a stem without input 0)")
@@ -1312,11 +1313,11 @@ class Executor:
             extra["tracks"] = tracks
         art.path = final       # the staged file is moved into place unchanged once every output passed (same sha256)
         return {"output_id": out.output_id, "status": "completed", "path": str(final), "format": out.format, "artifact": art.to_dict(), **extra,
-                "segments": [s.to_dict() for s in st.segments], "seconds": seconds, "tool_commands_observed": commands,
+                "segments": [s.to_dict() for s in heard(st.segments)], "seconds": seconds, "tool_commands_observed": commands,
                 "provenance": {"skill": SKILL_ID, "skill_version": VERSION, "tool": "ffmpeg-skill/audio",
                                "tool_versions": dict(self.tool_versions),
                                "output_hash": art.sha256, "node_id": st.node.node_id, "operation_id": st.identity, "operations": chain,
-                               "sources": {sid: {"path": s["path"], "sha256": s["sha256"], "size": s["size"]} for sid, s in sources.items() if any(seg.source_id == sid for seg in st.segments)}}}
+                               "sources": {sid: {"path": s["path"], "sha256": s["sha256"], "size": s["size"]} for sid, s in sources.items() if any(seg.source_id == sid for seg in heard(st.segments))}}}
 
     def _measure_delivered(self, st: NodeState, out: Any, target: Path, timeout: Optional[float]) -> Dict[str, Any]:
         """A LOUDNESS_SET version's delivered file is measured again (ffmpeg-skill/loudness --measure-only, required

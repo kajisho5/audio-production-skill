@@ -303,6 +303,39 @@ def _mix(duck, levels=None):
     return [{"op_id": "m", "type": "MIX", "inputs": ["track:t1", "track:t2", "track:t3"], "parameters": params}]
 
 
+@pytest.mark.parametrize("report", [{"amount_db": 12, "threshold_db": -30, "ratio": 4}, None])
+def test_the_duck_report_is_recorded_as_ffmpeg_skill_gives_it(tmp_path, monkeypatch, report):
+    """measurements.duck.engine_report is ffmpeg-skill's `audio.duck` object, whatever filter ran; no report, no key (ADR-27)."""
+    from audio_production import executor
+    from audio_production.adapter import ToolRun
+    from audio_production.executor import Artifact, Executor, NodeState
+    from audio_production.graph import OperationGraph
+    from audio_production.model import parse_request
+    from audio_production.security import PathPolicy
+    ex = Executor(PathPolicy(str(tmp_path)), FfmpegSkill(_fake_skill(tmp_path / "skill", _contract_doc())))
+    src = Artifact(tmp_path / "a.wav", 6.0, 1, 48000, "pcm_s16le", 1, "0" * 64)
+    sources = {"a": {"source_id": "a", "path": str(src.path), "sha256": src.sha256, "duration": 6.0, "channels": 1, "sample_rate": 48000, "has_video": False}}
+    g = OperationGraph(parse_request(request_doc(_mix({"input": 1, "amount_db": 12}), tracks=[{"track_id": f"t{i}", "source_id": "a"} for i in (1, 2, 3)])).project)
+    states = {n: NodeState(g.nodes[n], n.replace(":", "_")) for n in g.order}
+    for n in g.order:
+        ex._plan_node(states, states[n], sources)
+        if n.startswith("track:"):
+            states[n].artifact = src
+    calls = []
+
+    def run_tool(tool, args, timeout=None):
+        calls.append(args)
+        audio = {"duck": report} if report and "--duck" in args else {}
+        return ToolRun(tool, args, 0, {"status": "completed", "audio": audio}, "", 0.0, ["ffmpeg -filter_complex some_other_ducker"])
+
+    monkeypatch.setattr(ex.skill, "run_tool", run_tool)
+    monkeypatch.setattr(ex, "_validate_artifact", lambda path, st, **kw: executor.Artifact(path, 6.0, 1, 48000, "pcm_s16le", 1, "1" * 64))
+    ex._execute_node(states, states["op:m"], sources, tmp_path, None, reuse=False)
+    assert ["--duck" in c for c in calls] == [True, False]
+    duck = states["op:m"].measurements["duck"]
+    assert duck.get("engine_report") == report and ("engine_report" in duck) is (report is not None)
+
+
 def test_duck_argv_follows_the_detected_flags(tmp_path):
     ws = tmp_path / "ws"
     ws.mkdir()

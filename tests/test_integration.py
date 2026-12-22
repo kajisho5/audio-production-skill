@@ -788,6 +788,12 @@ def test_stems_sum_to_the_mix(workspace):
     assert [(s["stem_id"], s["role"], s["samples"], s["programme_samples"]) for s in summary["stems"]] == [
         ("dialogue", "dialogue", 288000, 288000), ("music", "music", 288000, 288000), ("effects", "effects", 288000, 288000)]
     assert all(s["status"] == "completed" and s["outputs"] for s in summary["stems"])
+    # each stem's segments and provenance name its own source only; the mix names all three
+    by_id = {o["output_id"]: o for o in d["outputs"]}
+    for out_id, want in (("mix", {"d", "m", "e"}), ("dialogue", {"d"}), ("music", {"m"}), ("effects", {"e"})):
+        o = by_id[out_id]
+        assert set(o["provenance"]["sources"]) == {s["source_id"] for s in o["segments"]} == want, out_id
+        assert {s["source_id"] for s in results(d)[o["provenance"]["node_id"]]["segments"]} == want, out_id
 
 
 def test_stems_group_two_inputs_and_refuse_the_group_reference(workspace):
