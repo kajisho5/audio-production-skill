@@ -35,7 +35,8 @@ targets, any semantic judgement ("this is speech"), production planning, approva
 Source time and timeline time are separate. A track over a 6 s source starts as one segment
 `timeline [0,6) ← source [0,6)`. TRIM 1..4 yields `[0,3) ← [1,4)`; CUT of `[1,2)` then yields `[0,1) ← [1,2)` and
 `[1,2) ← [3,4)`. Gain / fades / normalisation / channel operations keep the mapping. MIX keeps every input's segments
-tagged with `input_index`, clipped to the first input's duration. Every artifact and every output therefore carries
+tagged with `input_index`, clipped to the first input's duration. A STEM has the same length but reports only its
+members' segments, so its `provenance.sources` names no source that is not in the file. Every artifact and every output therefore carries
 `output → operation → source → source range`. `SILENCE_REMOVE` applies `margin` and `min_duration` arithmetic to the
 caller's ranges first (`measurements.effective_ranges` records the result); `FILLER_REMOVE` derives its ranges from
 the caller's word timings and lexicon (`fillers.py`, ADR-18) and records them the same way. CONCAT places inputs one after another,

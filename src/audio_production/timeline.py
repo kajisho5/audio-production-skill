@@ -24,6 +24,7 @@ class AudioSegment:
     source_start: float
     source_end: float
     input_index: int = 0     # which input of a MIX contributed it (0 for single-input chains)
+    heard: bool = True       # False: only sets the length (an input of a STEM that is not one of its members); never reported
 
     @property
     def duration(self) -> float:
@@ -39,6 +40,11 @@ def base_segments(source_id: str, duration: float) -> List[AudioSegment]:
     if duration <= 0:
         raise AudioError("INVALID_INPUT", f"source {source_id!r} has no positive duration", {"source_id": source_id, "duration": duration})
     return [AudioSegment(0.0, duration, source_id, 0.0, duration)]
+
+
+def heard(segments: List[AudioSegment]) -> List[AudioSegment]:
+    """The segments whose sound is in the artifact: what the response and the provenance report."""
+    return [s for s in segments if s.heard]
 
 
 def total_duration(segments: List[AudioSegment]) -> float:
@@ -60,7 +66,7 @@ def keep_ranges(segments: List[AudioSegment], keep: List[TimeRange], where: str 
             if b - a <= EPS:
                 continue
             off_a, off_b = a - seg.timeline_start, b - seg.timeline_start
-            out.append(AudioSegment(cursor, cursor + (b - a), seg.source_id, seg.source_start + off_a, seg.source_start + off_b, seg.input_index))
+            out.append(AudioSegment(cursor, cursor + (b - a), seg.source_id, seg.source_start + off_a, seg.source_start + off_b, seg.input_index, seg.heard))
             cursor += b - a
     if not out:
         raise AudioError("INVALID_TIME_RANGE", f"{where}: nothing would remain", {"duration": total})
@@ -115,7 +121,7 @@ def mix(inputs: List[List[AudioSegment]]) -> List[AudioSegment]:
             end = min(s.timeline_end, total)
             if end - s.timeline_start <= EPS:
                 continue
-            out.append(AudioSegment(s.timeline_start, end, s.source_id, s.source_start, s.source_start + (end - s.timeline_start), idx))
+            out.append(AudioSegment(s.timeline_start, end, s.source_id, s.source_start, s.source_start + (end - s.timeline_start), idx, s.heard))
     return out
 
 
@@ -130,7 +136,7 @@ def concat(inputs: List[List[AudioSegment]], crossfade: float = 0.0) -> List[Aud
         if crossfade > 0 and d <= crossfade + EPS:
             raise AudioError("INVALID_TIME_RANGE", f"CONCAT: input {idx} ({d:.3f}s) is not longer than the crossfade ({crossfade}s)", {"input_index": idx, "duration": d, "crossfade": crossfade})
         for s in segs:
-            out.append(AudioSegment(offset + s.timeline_start, offset + s.timeline_end, s.source_id, s.source_start, s.source_end, idx))
+            out.append(AudioSegment(offset + s.timeline_start, offset + s.timeline_end, s.source_id, s.source_start, s.source_end, idx, s.heard))
         offset += d - (crossfade if idx < len(inputs) - 1 else 0.0)
     return out
 
