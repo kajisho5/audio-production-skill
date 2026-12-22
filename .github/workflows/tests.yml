@@ -2,7 +2,9 @@ name: tests
 on:
   push:
     branches: [main]
+    paths-ignore: [AGENTS.md, CLAUDE.md, ECOSYSTEM_ROADMAP.md]
   pull_request:
+    paths-ignore: [AGENTS.md, CLAUDE.md, ECOSYSTEM_ROADMAP.md]   # read by no test
   schedule:
     - cron: "41 5 * * *"   # daily: a new ffmpeg-skill release on main is exercised without a commit here
   workflow_dispatch:
@@ -11,6 +13,11 @@ on:
 # behaviour: no --overwrite, NORMALIZE result in the call's own response) and ffmpeg-skill's current main.
 permissions:
   contents: read
+
+concurrency:
+  # a new push to a pull request cancels that pull request's run in progress; main, scheduled and manual runs are never cancelled
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || format('{0}-{1}', github.ref, github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
